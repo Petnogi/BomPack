@@ -4,7 +4,7 @@
 
 **Четыре мини-игры в одной коробке. Один HTML-файл на игру — без сборки, фреймворков и зависимостей.**
 
-[![Играть](https://img.shields.io/badge/▶_PLAY_NOW-ff2e88?style=for-the-badge&labelColor=1b0a3d)](https://petnogi.github.io/Rusty/)
+[![Играть](https://img.shields.io/badge/▶_PLAY_NOW-ff2e88?style=for-the-badge&labelColor=1b0a3d)](https://petnogi.github.io/BomPack/)
 [![HTML5 Canvas](https://img.shields.io/badge/HTML5-Canvas_2D-e34f26?style=flat-square&logo=html5&logoColor=white)](#-технологии)
 [![Vanilla JS](https://img.shields.io/badge/JavaScript-zero_deps-f7df1e?style=flat-square&logo=javascript&logoColor=black)](#-технологии)
 [![4 games](https://img.shields.io/badge/games-4-ff5fd2?style=flat-square)](#-игры)
@@ -136,13 +136,13 @@
 
 ## 🚀 Как запустить
 
-**Онлайн:** [petnogi.github.io/Rusty](https://petnogi.github.io/Rusty/)
+**Онлайн:** [petnogi.github.io/BomPack](https://petnogi.github.io/BomPack/)
 
 **Локально:** сборка и сервер не нужны — достаточно открыть `index.html` в браузере.
 
 ```bash
-git clone https://github.com/Petnogi/Rusty.git
-cd Rusty
+git clone https://github.com/Petnogi/BomPack.git
+cd BomPack
 # открой index.html двойным кликом
 ```
 
@@ -151,7 +151,7 @@ cd Rusty
 ## 🗂️ Структура проекта
 
 ```text
-Rusty/
+BomPack/
 ├── index.html                  # меню выбора игр «Бомжовка Пати Пак»
 ├── game.html                   # 1. Ёлка — платформер-подъём
 ├── game2.html                  # 2. Танцор — ритм-игра
