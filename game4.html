@@ -1372,6 +1372,22 @@ function render() {
   } else {
     drawResult();
   }
+  drawMenuButton();
+}
+
+const MENU_BTN = { x: 480, y: 27, w: 116, h: 34 };
+function inMenuBtn(x, y) {
+  return Math.abs(x - MENU_BTN.x) <= MENU_BTN.w / 2 && Math.abs(y - MENU_BTN.y) <= MENU_BTN.h / 2;
+}
+function drawMenuButton() {
+  ctx.save();
+  rrect(ctx, MENU_BTN.x - MENU_BTN.w / 2, MENU_BTN.y - MENU_BTN.h / 2, MENU_BTN.w, MENU_BTN.h, MENU_BTN.h / 2);
+  ctx.fillStyle = 'rgba(8,14,26,.78)'; ctx.fill();
+  ctx.strokeStyle = 'rgba(143,230,255,.7)'; ctx.lineWidth = 1.6; ctx.stroke();
+  ctx.fillStyle = '#e4f1ff';
+  ctx.font = font(14, 800); ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  ctx.fillText('В меню', MENU_BTN.x, MENU_BTN.y + 1);
+  ctx.restore();
 }
 
 // --- ввод ---
@@ -1404,6 +1420,10 @@ window.addEventListener('blur', () => { G.keys = {}; G.touchGas = false; G.touch
 canvas.addEventListener('pointerdown', e => {
   e.preventDefault();
   Sfx.unlock();
+  const r = canvas.getBoundingClientRect();
+  const x = (e.clientX - r.left) / r.width * W;
+  const y = (e.clientY - r.top) / r.height * H;
+  if (inMenuBtn(x, y)) { window.location.href = 'index.html'; return; }
   if (G.phase !== 'play') { startGame(); return; }
   if (G.paused) { resumePlay(); return; }
   G.touchBrake = true;

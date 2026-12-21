@@ -304,7 +304,8 @@ const BTN = {
   left: { x: 86, y: 462, r: 42 },
   right: { x: 190, y: 462, r: 42 },
   jump: { x: 858, y: 448, r: 56 },
-  mute: { x: 928, y: 26, r: 15 }
+  mute: { x: 928, y: 26, r: 15 },
+  menu: { x: 842, y: 26, w: 118, h: 34 }
 };
 const pointers = new Map();
 function canvasPos(ev) {
@@ -312,6 +313,10 @@ function canvasPos(ev) {
   return { x: (ev.clientX - r.left) / r.width * W, y: (ev.clientY - r.top) / r.height * H };
 }
 function inBtn(p, b, pad) { const rr = b.r + (pad || 0); return dist2(p.x, p.y, b.x, b.y) <= rr * rr; }
+function inRect(p, b, pad) {
+  const hw = b.w / 2 + (pad || 0), hh = b.h / 2 + (pad || 0);
+  return Math.abs(p.x - b.x) <= hw && Math.abs(p.y - b.y) <= hh;
+}
 function updateTouchState() {
   tc.left = false; tc.right = false; tc.jump = false;
   for (const which of pointers.values()) {
@@ -327,6 +332,7 @@ function bindPointer(el) {
     ev.preventDefault();
     Sfx.unlock();
     const p = canvasPos(ev);
+    if (inRect(p, BTN.menu, 4)) { window.location.href = 'index.html'; return; }
     if (inBtn(p, BTN.mute, 8)) { Sfx.toggleMute(); return; }
     if (game.state === 'menu' || game.state === 'paused' || ((game.state === 'gameover' || game.state === 'win') && restartCooldown <= 0)) {
       requestStart();
@@ -1474,6 +1480,18 @@ function drawMuteButton() {
   ctx.restore();
 }
 
+function drawMenuButton() {
+  const b = BTN.menu;
+  ctx.save();
+  rrect(b.x - b.w / 2, b.y - b.h / 2, b.w, b.h, b.h / 2);
+  ctx.fillStyle = 'rgba(8,14,36,.62)'; ctx.fill();
+  ctx.strokeStyle = 'rgba(255,226,122,.65)'; ctx.lineWidth = 1.6; ctx.stroke();
+  ctx.fillStyle = '#ffe27a';
+  ctx.font = font(14, 800); ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  ctx.fillText('В меню', b.x, b.y + 0.5);
+  ctx.restore();
+}
+
 function drawTouchControls() {
   if (!(touchUI && game.state === 'playing')) return;
   const btn = (b, pressed, icon) => {
@@ -1683,6 +1701,7 @@ function render(t) {
   else if (game.state === 'paused') drawPause(t);
   else if (game.state === 'gameover') drawGameOver(t);
   else if (game.state === 'win') drawWin(t);
+  drawMenuButton();
 }
 
 const CONFETTI_COLORS = ['#ffd23f', '#ff4d5a', '#4dc3ff', '#7dff6b', '#ff8ad8', '#ffa23a', '#ffffff', '#c58bff'];

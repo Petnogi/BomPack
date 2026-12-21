@@ -1102,6 +1102,10 @@ const LANE_ROT = [-Math.PI / 2, Math.PI, 0, Math.PI / 2];
 const LANE_X = [664, 740, 816, 892];
 const LANE_W = 64, HIT_Y = 450, SPAWN_Y = 46;
 const PANEL = { x: 612, y: 12, w: 338, h: 492 };
+const MENU_BTN = { x: 480, y: 27, w: 116, h: 34 };
+function inMenuBtn(x, y) {
+  return Math.abs(x - MENU_BTN.x) <= MENU_BTN.w / 2 && Math.abs(y - MENU_BTN.y) <= MENU_BTN.h / 2;
+}
 const KEY_TO_LANE = {
   ArrowLeft: 0, KeyA: 0, ArrowDown: 1, KeyS: 1,
   ArrowUp: 2, KeyW: 2, ArrowRight: 3, KeyD: 3
@@ -1709,6 +1713,18 @@ function render() {
     if (G.phase === 'menu') drawMenu();
     else if (G.phase === 'play' && G.paused) drawPause();
   }
+  drawMenuButton();
+}
+
+function drawMenuButton() {
+  ctx.save();
+  rrect(ctx, MENU_BTN.x - MENU_BTN.w / 2, MENU_BTN.y - MENU_BTN.h / 2, MENU_BTN.w, MENU_BTN.h, MENU_BTN.h / 2);
+  ctx.fillStyle = 'rgba(8,12,32,.72)'; ctx.fill();
+  ctx.strokeStyle = 'rgba(255,106,213,.75)'; ctx.lineWidth = 1.6; ctx.stroke();
+  ctx.fillStyle = '#ffe27a';
+  ctx.font = font(14, 800); ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  ctx.fillText('В меню', MENU_BTN.x, MENU_BTN.y + 1);
+  ctx.restore();
 }
 
 function drawPause() {
@@ -1752,11 +1768,12 @@ window.addEventListener('keydown', e => {
 
 canvas.addEventListener('pointerdown', e => {
   e.preventDefault();
-  if (G.phase !== 'play') { startGame(); return; }
-  if (G.paused) { resumePlay(); return; }
   const r = canvas.getBoundingClientRect();
   const x = (e.clientX - r.left) / r.width * W;
   const y = (e.clientY - r.top) / r.height * H;
+  if (inMenuBtn(x, y)) { window.location.href = 'index.html'; return; }
+  if (G.phase !== 'play') { startGame(); return; }
+  if (G.paused) { resumePlay(); return; }
   for (let i = 0; i < 4; i++) {
     if (Math.abs(x - LANE_X[i]) < 34 && y > HIT_Y - 110 && y < HIT_Y + 60) { handleHit(i); break; }
   }
