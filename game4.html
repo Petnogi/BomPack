@@ -1,0 +1,1435 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>Склон</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #070b14; overflow: hidden; }
+  #wrap { position: fixed; inset: 0; background: radial-gradient(circle at 50% 30%, #16233a, #070b14 75%); }
+  canvas {
+    position: absolute; display: block; touch-action: none;
+    user-select: none; -webkit-user-select: none; -webkit-tap-highlight-color: transparent;
+    border-radius: 6px; box-shadow: 0 10px 60px rgba(0,0,0,.6);
+  }
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="game" width="960" height="540"></canvas></div>
+<script>
+(() => {
+'use strict';
+
+// ============================================================
+// 1. ОБЩЕЕ
+// ============================================================
+const W = 960, H = 540;
+const TAU = Math.PI * 2;
+const FONT = '"Segoe UI", "Trebuchet MS", Arial, sans-serif';
+const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
+const lerp = (a, b, t) => a + (b - a) * t;
+const smooth = t => t * t * (3 - 2 * t);
+const font = (size, weight) => (weight || 700) + ' ' + size + 'px ' + FONT;
+
+function mulberry32(a) {
+  return function () {
+    a |= 0; a = a + 0x6D2B79F5 | 0;
+    let t = Math.imul(a ^ a >>> 15, 1 | a);
+    t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+    return ((t ^ t >>> 14) >>> 0) / 4294967296;
+  };
+}
+
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+let dpr = 1;
+function resize() {
+  dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const scale = Math.min(window.innerWidth / W, window.innerHeight / H);
+  const cw = Math.max(1, Math.floor(W * scale)), ch = Math.max(1, Math.floor(H * scale));
+  canvas.style.width = cw + 'px'; canvas.style.height = ch + 'px';
+  canvas.style.left = Math.floor((window.innerWidth - cw) / 2) + 'px';
+  canvas.style.top = Math.floor((window.innerHeight - ch) / 2) + 'px';
+  canvas.width = Math.round(W * dpr); canvas.height = Math.round(H * dpr);
+}
+window.addEventListener('resize', resize);
+resize();
+
+function rrect(c, x, y, w, h, r) {
+  r = Math.min(r, w / 2, h / 2);
+  c.beginPath();
+  c.moveTo(x + r, y);
+  c.arcTo(x + w, y, x + w, y + h, r);
+  c.arcTo(x + w, y + h, x, y + h, r);
+  c.arcTo(x, y + h, x, y, r);
+  c.arcTo(x, y, x + w, y, r);
+  c.closePath();
+}
+
+// ============================================================
+// 2. ЗВУК
+// ============================================================
+const Sfx = (() => {
+  let ac = null, master = null, noiseBuf = null;
+  let muted = false;
+  try { muted = localStorage.getItem('slope_mute') === '1'; } catch (e) {}
+  function ensure() {
+    if (!ac) {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return null;
+      try { ac = new AC(); } catch (e) { return null; }
+      master = ac.createGain(); master.gain.value = muted ? 0 : 0.34; master.connect(ac.destination);
+    }
+    if (ac.state === 'suspended') { try { ac.resume(); } catch (e) {} }
+    return ac;
+  }
+  function tone(freq, dur, type, vol, slideTo, delay) {
+    if (muted) return; const c = ensure(); if (!c) return;
+    const t = c.currentTime + (delay || 0);
+    const o = c.createOscillator(), g = c.createGain();
+    o.type = type || 'sine';
+    o.frequency.setValueAtTime(Math.max(20, freq), t);
+    if (slideTo) o.frequency.exponentialRampToValueAtTime(Math.max(20, slideTo), t + dur);
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.exponentialRampToValueAtTime(Math.max(0.0002, vol || 0.15), t + 0.01);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    o.connect(g); g.connect(master); o.start(t); o.stop(t + dur + 0.04);
+  }
+  function noise(dur, vol, freq, q, delay) {
+    if (muted) return; const c = ensure(); if (!c) return;
+    if (!noiseBuf) {
+      noiseBuf = c.createBuffer(1, Math.floor(c.sampleRate * 0.8), c.sampleRate);
+      const d = noiseBuf.getChannelData(0);
+      for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
+    }
+    const t = c.currentTime + (delay || 0);
+    const s = c.createBufferSource(); s.buffer = noiseBuf;
+    const f = c.createBiquadFilter(); f.type = 'bandpass'; f.frequency.value = freq || 900; f.Q.value = q || 0.9;
+    const g = c.createGain();
+    g.gain.setValueAtTime(Math.max(0.0002, vol || 0.15), t);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    s.connect(f); f.connect(g); g.connect(master); s.start(t); s.stop(t + dur + 0.03);
+  }
+  return {
+    unlock() { if (!muted) ensure(); },
+    get muted() { return muted; },
+    toggleMute() {
+      muted = !muted;
+      try { localStorage.setItem('slope_mute', muted ? '1' : '0'); } catch (e) {}
+      if (!muted) ensure();
+      if (master) master.gain.value = muted ? 0 : 0.34;
+    },
+    tap() { tone(320, 0.05, 'triangle', 0.04); },
+    lane() { noise(0.1, 0.07, 700, 1.2); tone(300, 0.05, 'triangle', 0.03, 380); },
+    carve() { noise(0.16, 0.06, 2400, 0.9); },
+    fall() {
+      noise(0.3, 0.22, 320, 0.7); tone(140, 0.3, 'sawtooth', 0.12, 48);
+      noise(0.12, 0.16, 1200, 0.8, 0.04);
+    },
+    thud() { noise(0.2, 0.2, 160, 0.7); tone(70, 0.2, 'sine', 0.14, 40); },
+    win() { [72, 76, 79, 84, 88, 91].forEach((m, i) => tone(440 * Math.pow(2, (m - 69) / 12), 0.3, 'triangle', 0.12, 0, i * 0.11)); },
+    lose() { [64, 60, 56, 51].forEach((m, i) => tone(440 * Math.pow(2, (m - 69) / 12), 0.36, 'sawtooth', 0.07, 0, i * 0.16)); },
+    tick() { tone(880, 0.03, 'square', 0.02); },
+    whoosh() { noise(0.18, 0.08, 1500, 1.1); }
+  };
+})();
+
+// ============================================================
+// 3. МИР: КОНСТАНТЫ И РАСКЛАДКА (вид из-за спины, сверху-сзади)
+// ============================================================
+const WORLD_LEN = 54000, START_X = 60, FINISH_X = WORLD_LEN - 220;
+const LAT_MAX = 212;                         // насколько можно сместиться от центра склона
+const LAT_SPEED = 460;                       // скорость поперечного перемещения по склону
+const PLAYER_HALF = 30;                      // половина ширины героя для столкновений
+const HORIZON = 196;                         // линия горизонта на экране
+const PLAYER_Z = 320;                        // дистанция от камеры до героя
+const PLAYER_Y = 476;                        // экранная Y точки под героем
+const LAT_K = 1.55;                          // масштаб бокового смещения
+const MAX_HP = 3;
+const MIN_SPEED = 190, MAX_SPEED = 730, START_SPEED = 230;
+const CATCH_SPEED = 590;                     // порог подсечки канта (скорость набегания +30%)
+const ACCEL = 78, BRAKE = 340;               // склон разгоняет сам, тормозить нужно вручную
+const FALL_TIME = 1.6, FALL_SPEED_RESET = 250, INVULN_TIME = 1.1;
+const HINT_MIN = 330, HINT_MAX = CATCH_SPEED - 40;
+const HEAD_H = 150;                          // высота головы героя над снегом (для падения)
+
+const RNG = mulberry32(20261223);
+const OBSTACLES = [];
+(function () {
+  let x = 1500;
+  const mk = (ox, lx) => {
+    const kind = RNG() < 0.5 ? 'drift' : 'tree';
+    OBSTACLES.push({ x: ox, lx, kind, s: 0.85 + RNG() * 0.35, hit: false, seed: Math.floor(RNG() * 1000) });
+  };
+  while (x < FINISH_X - 560) {
+    const r = RNG();
+    if (r < 0.52) {
+      // один сугроб/ёлка в случайном месте склона
+      mk(x, (RNG() * 2 - 1) * 185);
+    } else {
+      // пара препятствий с одной стороны — с другой стороны остаётся проход
+      const side = r < 0.76 ? -1 : 1;
+      mk(x, side * (158 + RNG() * 42));
+      mk(x + 60 + RNG() * 70, side * (10 + RNG() * 85));
+    }
+    x += 340 + RNG() * 230;
+  }
+})();
+// боковые декоративные ёлки и разметочные вешки
+const DECOR = [];
+(function () {
+  let x = 60;
+  while (x < WORLD_LEN + 1200) {
+    const side = RNG() < 0.5 ? -1 : 1;
+    DECOR.push({ x, lx: side * (360 + RNG() * 300), s: 0.85 + RNG() * 0.75, seed: Math.floor(RNG() * 1000) });
+    if (RNG() < 0.4) DECOR.push({ x: x + 60 + RNG() * 90, lx: -side * (370 + RNG() * 320), s: 0.8 + RNG() * 0.6, seed: Math.floor(RNG() * 1000) });
+    x += 90 + RNG() * 120;
+  }
+})();
+const POLES = [];
+for (let x = 240, i = 0; x < FINISH_X + 500; x += 380, i++) {
+  POLES.push({ x, lx: -274, c: i % 2 ? '#ff7a3a' : '#3f9fe0' });
+  POLES.push({ x, lx: 274, c: i % 2 ? '#3f9fe0' : '#ff7a3a' });
+}
+const BG_TREES = [];
+for (let i = 0; i < 130; i++) {
+  BG_TREES.push({ x: RNG() * (WORLD_LEN + 2400), y: RNG(), s: 0.35 + RNG() * 0.5, layer: RNG() < 0.5 ? 0 : 1 });
+}
+const SNOWFLAKES = [];
+for (let i = 0; i < 90; i++) {
+  SNOWFLAKES.push({ x: RNG() * W, y: RNG() * H, r: 0.8 + RNG() * 1.8, sp: 14 + RNG() * 30, ph: RNG() * TAU });
+}
+const HINT_COMBOS = [
+  '↑ + ↓ + ← + →', 'W + S + A + D + Space', 'Shift + Ctrl + Alt + Del',
+  'Ctrl + Z + Shift + Insert', 'F1 + F2 + Alt + Tab', 'CapsLock + NumLock + PrtSc',
+  'Alt + F4 + Enter', '← + → + Shift + Pause', 'Home + End + PgUp + PgDn',
+  'Ctrl + Alt + Shift + Win', 'Tab + Esc + Backspace', 'Numpad 0 + 1 + 2 + 3',
+  'W + ↑ + Shift + Space', 'A + D + Ctrl + Alt + F12'
+];
+
+// ============================================================
+// 4. ГЕРОЙ (вид со спины)
+// ============================================================
+const SPAL = {
+  outline: 'rgba(5,8,14,.92)',
+  jacket: '#171a20', jacketHi: '#343b47', jacketSh: '#0b0d11',
+  pants: '#232529', pantsHi: '#3b3f47', pantsSh: '#131418',
+  boot: '#0d0f13', bootHi: '#2b3039',
+  glove: '#101216', gloveHi: '#2c313a',
+  hood: '#ff8420', hoodHi: '#ffb463', hoodSh: '#b84e0c',
+  helmet: '#2f6fd6', helmetHi: '#79b0f5', helmetSh: '#153a82',
+  strap: '#0c0e12', strapHi: '#3d434f',
+  board: '#e6d3a8', boardHi: '#f8eed4', boardSh: '#b99c6c', boardLine: 'rgba(28,20,9,.92)'
+};
+
+function capsulePath(c, x1, y1, x2, y2, r1, r2) {
+  const a = Math.atan2(y2 - y1, x2 - x1);
+  c.beginPath();
+  c.arc(x1, y1, r1, a + Math.PI / 2, a + Math.PI * 1.5);
+  c.arc(x2, y2, r2, a - Math.PI / 2, a + Math.PI / 2);
+  c.closePath();
+}
+function capsule(c, x1, y1, x2, y2, r1, r2, fill, outline, lw) {
+  if (outline) { capsulePath(c, x1, y1, x2, y2, r1, r2); c.strokeStyle = outline; c.lineWidth = lw || 2.2; c.lineJoin = 'round'; c.stroke(); }
+  capsulePath(c, x1, y1, x2, y2, r1, r2); c.fillStyle = fill; c.fill();
+}
+
+// доска: бежевая, поперёк склона (вид сзади-сверху), загнутые вверх носок и пятка
+function drawBoardBack(c, tilt, alpha) {
+  c.save();
+  if (alpha !== undefined) c.globalAlpha *= alpha;
+  c.rotate(tilt || 0);
+  // тень на снегу
+  c.fillStyle = 'rgba(18,40,72,.28)';
+  c.beginPath(); c.ellipse(0, 12, 100, 14, 0, 0, TAU); c.fill();
+  // полотно доски: «банан» с загибами слева и справа
+  c.beginPath();
+  c.moveTo(-93, -21);
+  c.quadraticCurveTo(-102, -6, -86, 6);
+  c.quadraticCurveTo(-58, 16, 0, 16);
+  c.quadraticCurveTo(58, 16, 86, 6);
+  c.quadraticCurveTo(102, -6, 93, -21);
+  c.quadraticCurveTo(77, -9, 56, -9);
+  c.lineTo(-56, -9);
+  c.quadraticCurveTo(-77, -9, -93, -21);
+  c.closePath();
+  const bg = c.createLinearGradient(0, -21, 0, 16);
+  bg.addColorStop(0, SPAL.boardHi); bg.addColorStop(0.5, SPAL.board); bg.addColorStop(1, SPAL.boardSh);
+  c.fillStyle = bg; c.fill();
+  c.strokeStyle = SPAL.boardLine; c.lineWidth = 2.4; c.lineJoin = 'round'; c.stroke();
+  // блик по верхней кромке и линия скользящей поверхности
+  c.strokeStyle = 'rgba(255,250,235,.7)'; c.lineWidth = 2;
+  c.beginPath(); c.moveTo(-58, -5.5); c.lineTo(58, -5.5); c.stroke();
+  c.strokeStyle = 'rgba(120,92,48,.5)'; c.lineWidth = 1.6;
+  c.beginPath(); c.moveTo(-54, 2); c.quadraticCurveTo(0, 5, 54, 2); c.stroke();
+  // тёмный кант по низу
+  c.strokeStyle = '#191b20'; c.lineWidth = 3.2;
+  c.beginPath(); c.moveTo(-86, 6); c.quadraticCurveTo(-58, 16, 0, 16); c.quadraticCurveTo(58, 16, 86, 6); c.stroke();
+  // крепления: разворот 15° на 15° (задняя нога — влево-назад, передняя — вправо-вперёд)
+  for (const [bx, ang] of [[-31, -0.26], [31, 0.26]]) {
+    c.save(); c.translate(bx, -1); c.rotate(ang);
+    c.fillStyle = '#121419'; rrect(c, -15, -12, 30, 22, 6); c.fill();
+    c.strokeStyle = 'rgba(4,6,10,.95)'; c.lineWidth = 1.8; c.stroke();
+    c.fillStyle = '#3a414d'; rrect(c, -11, -9, 22, 5, 2.2); c.fill();
+    c.fillStyle = '#262b34'; rrect(c, -12, 1, 24, 4.5, 2); c.fill();
+    c.restore();
+  }
+  c.restore();
+}
+
+// фигура райдера со спины, стойка поперёк склона («лист» на заднем канте)
+// pose: { t, brake (0..1), gas (0..1), lean (-1..1), crouch }
+function drawRiderBack(c, pose) {
+  const t = pose.t || 0;
+  const brake = pose.brake || 0;
+  const gas = pose.gas || 0;
+  const lean = pose.lean || 0;
+  const crouch = (pose.crouch || 0) + brake * 7 + gas * 2;
+  const sway = Math.sin(t * 2.1) * 1.4;
+  const bob = Math.sin(t * 6.4) * 0.9;
+
+  c.save();
+  c.lineJoin = 'round';
+  c.rotate(lean * 0.12);
+  c.translate(-brake * 3 + lean * 6, 0);
+
+  // --- доска поперёк склона (всегда, никогда не разворачивается вниз) ---
+  drawBoardBack(c, lean * 0.10 + brake * 0.04);
+
+  // --- ноги широко расставлены в стороны (тёмно-тёмно-серые штаны) ---
+  const dy = crouch * 0.55;
+  const hipL = [-13, -72 + dy + bob], hipR = [13, -72 + dy + bob];
+  const kneeL = [-30 - brake * 3, -42 + dy * 0.5], kneeR = [30 + brake * 3, -42 + dy * 0.5];
+  const footL = [-31, -13], footR = [31, -13];
+  capsule(c, hipL[0], hipL[1], kneeL[0], kneeL[1], 11.2, 8.8, SPAL.pants, SPAL.outline, 2.4);
+  capsule(c, kneeL[0], kneeL[1], footL[0] - 2, footL[1] - 6, 8.8, 7.4, SPAL.pants, SPAL.outline, 2.4);
+  capsule(c, hipR[0], hipR[1], kneeR[0], kneeR[1], 11.2, 8.8, SPAL.pants, SPAL.outline, 2.4);
+  capsule(c, kneeR[0], kneeR[1], footR[0] + 2, footR[1] - 6, 8.8, 7.4, SPAL.pants, SPAL.outline, 2.4);
+  // блики на штанах
+  c.strokeStyle = SPAL.pantsHi; c.lineWidth = 2.2; c.lineCap = 'round';
+  c.beginPath(); c.moveTo(hipL[0] - 2, hipL[1] + 4); c.lineTo(kneeL[0] - 3, kneeL[1] + 1); c.stroke();
+  c.beginPath(); c.moveTo(hipR[0] + 2, hipR[1] + 4); c.lineTo(kneeR[0] + 3, kneeR[1] + 1); c.stroke();
+  c.lineCap = 'butt';
+  // ботинки на креплениях, развёрнуты 15° на 15°
+  for (const [fx, fy, ang] of [[footL[0], footL[1], -0.26], [footR[0], footR[1], 0.26]]) {
+    c.save(); c.translate(fx, fy); c.rotate(ang);
+    rrect(c, -13, -10, 26, 20, 6);
+    c.fillStyle = SPAL.boot; c.fill();
+    c.strokeStyle = SPAL.outline; c.lineWidth = 2; c.stroke();
+    c.fillStyle = SPAL.bootHi; rrect(c, -8, -7.5, 16, 3.6, 1.6); c.fill();
+    c.fillStyle = 'rgba(70,78,92,.7)'; rrect(c, -9, 2, 18, 3, 1.4); c.fill();
+    c.restore();
+  }
+
+  // --- корпус (чёрная куртка) ---
+  c.save();
+  c.translate(0, -dy * 0.45 + bob + sway * 0.4);
+  capsule(c, 0, -82, 0, -116, 22, 20, SPAL.jacket, SPAL.outline, 2.6);
+  // блик слева и тень справа
+  c.strokeStyle = SPAL.jacketHi; c.lineWidth = 2.6; c.lineCap = 'round';
+  c.beginPath(); c.moveTo(-11, -87); c.quadraticCurveTo(-13, -101, -10, -113); c.stroke();
+  c.strokeStyle = 'rgba(0,0,0,.45)'; c.lineWidth = 2.2;
+  c.beginPath(); c.moveTo(9, -86); c.quadraticCurveTo(13, -100, 10, -111); c.stroke();
+  c.lineCap = 'butt';
+  // складки на спине
+  c.strokeStyle = 'rgba(70,80,96,.45)'; c.lineWidth = 1.5;
+  c.beginPath(); c.moveTo(-6, -90); c.quadraticCurveTo(0, -87, 6, -90); c.stroke();
+  c.beginPath(); c.moveTo(-5, -98); c.quadraticCurveTo(0, -95.5, 5, -98); c.stroke();
+
+  // --- руки разведены в стороны для баланса (чёрные рукава, перчатки) ---
+  const armSwing = Math.sin(t * 2.6) * 2.2;
+  for (const side of [-1, 1]) {
+    const sh = [side * 21, -112];
+    const el = [side * (46 + brake * 4), -99 + brake * 3];
+    const ha = [side * (58 + brake * 2) + armSwing * side, -78 + brake * 6 - lean * 5];
+    capsule(c, sh[0], sh[1], el[0], el[1], 8.4, 7, side < 0 ? SPAL.jacket : SPAL.jacketSh, SPAL.outline, 2.2);
+    capsule(c, el[0], el[1], ha[0], ha[1], 6.8, 5.8, side < 0 ? SPAL.jacket : SPAL.jacketSh, SPAL.outline, 2.2);
+    if (side < 0) {
+      c.strokeStyle = SPAL.jacketHi; c.lineWidth = 1.8; c.lineCap = 'round';
+      c.beginPath(); c.moveTo(sh[0] - 2, sh[1] + 2); c.lineTo(el[0] - 1, el[1] + 1); c.stroke();
+      c.lineCap = 'butt';
+    }
+    // перчатка
+    c.fillStyle = SPAL.glove; c.beginPath(); c.arc(ha[0], ha[1] + 1, 6.8, 0, TAU); c.fill();
+    c.strokeStyle = SPAL.outline; c.lineWidth = 1.9; c.stroke();
+    c.fillStyle = SPAL.gloveHi; c.beginPath(); c.arc(ha[0] - side * 2, ha[1] - 1.5, 2, 0, TAU); c.fill();
+  }
+
+  // --- капюшон (оранжевый) вокруг шеи и затылка ---
+  c.save();
+  c.translate(0, Math.sin(t * 1.7) * 0.6);
+  c.beginPath();
+  c.moveTo(-17, -111); c.quadraticCurveTo(-8, -100, 0, -93);
+  c.quadraticCurveTo(8, -100, 17, -111); c.quadraticCurveTo(0, -104, -17, -111); c.closePath();
+  const hd = c.createLinearGradient(0, -112, 0, -92);
+  hd.addColorStop(0, SPAL.hood); hd.addColorStop(1, SPAL.hoodSh);
+  c.fillStyle = hd; c.fill();
+  c.strokeStyle = SPAL.outline; c.lineWidth = 2; c.stroke();
+  c.beginPath(); c.ellipse(0, -128, 27, 19.5, 0, 0, TAU);
+  const hg = c.createLinearGradient(-24, -144, 22, -112);
+  hg.addColorStop(0, SPAL.hoodHi); hg.addColorStop(0.45, SPAL.hood); hg.addColorStop(1, SPAL.hoodSh);
+  c.fillStyle = hg; c.fill();
+  c.strokeStyle = SPAL.outline; c.lineWidth = 2.3; c.stroke();
+  c.fillStyle = 'rgba(120,48,6,.85)';
+  c.beginPath(); c.ellipse(0, -136, 21.5, 13.5, 0, 0, TAU); c.fill();
+  c.strokeStyle = SPAL.hoodHi; c.lineWidth = 2.4; c.lineCap = 'round';
+  c.beginPath(); c.arc(0, -128, 23, Math.PI * 0.86, Math.PI * 1.24); c.stroke();
+  c.lineCap = 'butt';
+
+  // --- шлем (синий) ---
+  c.beginPath(); c.arc(0, -143, 18.8, 0, TAU);
+  const hel = c.createRadialGradient(-7, -151, 2, 0, -141, 22);
+  hel.addColorStop(0, SPAL.helmetHi); hel.addColorStop(0.45, SPAL.helmet); hel.addColorStop(1, SPAL.helmetSh);
+  c.fillStyle = hel; c.fill();
+  c.strokeStyle = 'rgba(6,14,32,.95)'; c.lineWidth = 2.4; c.stroke();
+  c.strokeStyle = 'rgba(8,20,46,.65)'; c.lineWidth = 2;
+  c.beginPath(); c.moveTo(-7, -156); c.lineTo(1, -158.5); c.stroke();
+  c.beginPath(); c.moveTo(-8, -151.5); c.lineTo(-1, -154); c.stroke();
+  c.strokeStyle = 'rgba(225,240,255,.6)'; c.lineWidth = 2.2; c.lineCap = 'round';
+  c.beginPath(); c.arc(0, -143, 14.5, Math.PI * 1.08, Math.PI * 1.36); c.stroke();
+  c.lineCap = 'butt';
+  // --- резинка очков (чёрная) вокруг шлема ---
+  c.strokeStyle = SPAL.strap; c.lineWidth = 7; c.lineCap = 'butt';
+  c.beginPath(); c.arc(0, -143, 17.6, Math.PI * 0.16, Math.PI * 0.84); c.stroke();
+  c.strokeStyle = SPAL.strapHi; c.lineWidth = 1.6;
+  c.beginPath(); c.arc(0, -143, 19.2, Math.PI * 0.28, Math.PI * 0.72); c.stroke();
+  c.fillStyle = '#232832'; rrect(c, 14.5, -144, 7, 9, 2); c.fill();
+  c.strokeStyle = 'rgba(0,0,0,.8)'; c.lineWidth = 1.3; c.stroke();
+  c.fillStyle = '#4b5464'; rrect(c, 16, -142.4, 4, 2.6, 1); c.fill();
+  c.restore(); // голова/капюшон
+  c.restore(); // корпус
+  c.restore();
+}
+
+// ============================================================
+// 5. ОТРИСОВКА МИРА (перспектива от третьего лица)
+// ============================================================
+function proj(X, r) {
+  const z = PLAYER_Z + r;
+  if (z < 46) return null;
+  const s = PLAYER_Z / z;
+  return { sx: W / 2 + (X - G.camLat) * s * LAT_K, sy: HORIZON + (PLAYER_Y - HORIZON) * s, s };
+}
+function playerScreenX() {
+  return W / 2 + (G.lat - G.camLat) * LAT_K;
+}
+
+function ridgeH(wx, k, seed) {
+  const a = Math.abs(Math.sin(wx * 0.0042 * k + seed));
+  const b = Math.abs(Math.sin(wx * 0.0105 * k + seed * 2.3));
+  const c = Math.abs(Math.sin(wx * 0.026 * k + seed * 4.1));
+  return Math.pow(a, 0.72) * 0.6 + Math.pow(b, 0.8) * 0.27 + c * 0.13;
+}
+function valleyK(x) {
+  const d = (x - W * 0.5) / 185;
+  return 1 - 0.8 * Math.exp(-d * d * 0.5);
+}
+function drawMountainLayer(px, factor, k, seed, baseY, amp, cols, snowCol) {
+  const off = px * factor;
+  ctx.beginPath();
+  ctx.moveTo(-20, HORIZON + 90);
+  for (let x = -20; x <= W + 20; x += 8) {
+    const h = ridgeH(x + off, k, seed) * valleyK(x);
+    ctx.lineTo(x, baseY - amp * h);
+  }
+  ctx.lineTo(W + 20, HORIZON + 90);
+  ctx.closePath();
+  const g = ctx.createLinearGradient(0, baseY - amp, 0, baseY + 30);
+  g.addColorStop(0, cols[0]); g.addColorStop(0.3, cols[1]); g.addColorStop(0.68, cols[2]); g.addColorStop(1, cols[3]);
+  ctx.fillStyle = g; ctx.fill();
+  // снежные шапки и освещённые гребни
+  if (snowCol) {
+    ctx.save(); ctx.clip();
+    ctx.fillStyle = snowCol;
+    for (let x = -20; x <= W + 20; x += 8) {
+      const h = ridgeH(x + off, k, seed) * valleyK(x);
+      const h2 = ridgeH(x + 8 + off, k, seed) * valleyK(x + 8);
+      const y = baseY - amp * h, y2 = baseY - amp * h2;
+      const depth = 10 + 30 * h;
+      ctx.beginPath();
+      ctx.moveTo(x, y); ctx.lineTo(x + 8, y2);
+      ctx.lineTo(x + 8 + 4, y2 + depth); ctx.lineTo(x + 4, y + depth);
+      ctx.closePath(); ctx.fill();
+    }
+    ctx.restore();
+  }
+}
+
+function drawRiver(t) {
+  const cx = W * 0.5, yTop = HORIZON - 36, yBot = HORIZON + 10;
+  const L = [], R = [];
+  for (let i = 0; i <= 12; i++) {
+    const k = i / 12;
+    const y = lerp(yTop, yBot, k);
+    const cxx = cx + Math.sin(k * 3.4 + 0.5) * 26 * (0.25 + k) - 14 * (1 - k);
+    const w = 5 + 56 * k * k;
+    L.push([cxx - w, y]); R.push([cxx + w, y]);
+  }
+  // долина реки: лента воды, уходящая вдаль
+  ctx.beginPath();
+  ctx.moveTo(L[0][0], L[0][1]);
+  for (let i = 1; i <= 12; i++) ctx.lineTo(L[i][0], L[i][1]);
+  for (let i = 12; i >= 0; i--) ctx.lineTo(R[i][0], R[i][1]);
+  ctx.closePath();
+  const rg = ctx.createLinearGradient(0, yTop, 0, yBot);
+  rg.addColorStop(0, '#7fa9d8'); rg.addColorStop(0.5, '#a6cdf0'); rg.addColorStop(1, '#d6ebff');
+  ctx.fillStyle = rg; ctx.fill();
+  ctx.strokeStyle = 'rgba(40,72,110,.65)'; ctx.lineWidth = 2; ctx.stroke();
+  // блики на воде
+  ctx.strokeStyle = 'rgba(255,255,255,.7)'; ctx.lineWidth = 1.5;
+  for (let i = 0; i < 4; i++) {
+    const k = 0.45 + i * 0.16;
+    const yy = lerp(yTop, yBot, k);
+    const xx = cx + Math.sin(k * 3.4 + 0.5) * 26 * (0.25 + k) - 14 * (1 - k) + Math.sin(t * 0.9 + i * 1.9) * 6;
+    const ww = 8 + i * 7;
+    ctx.beginPath(); ctx.moveTo(xx - ww / 2, yy); ctx.lineTo(xx + ww / 2, yy); ctx.stroke();
+  }
+}
+
+function drawSky(px, t) {
+  // небо — только узкая полоса над хребтами
+  const g = ctx.createLinearGradient(0, 0, 0, HORIZON + 10);
+  g.addColorStop(0, '#0a1428'); g.addColorStop(0.45, '#1f3760'); g.addColorStop(0.8, '#4e70a2'); g.addColorStop(1, '#8fb0d4');
+  ctx.fillStyle = g; ctx.fillRect(0, 0, W, HORIZON + 20);
+  // луна над горами
+  ctx.save(); ctx.globalCompositeOperation = 'lighter';
+  const mg = ctx.createRadialGradient(790, 54, 4, 790, 54, 110);
+  mg.addColorStop(0, 'rgba(214,234,255,.45)'); mg.addColorStop(1, 'rgba(214,234,255,0)');
+  ctx.fillStyle = mg; ctx.beginPath(); ctx.arc(790, 54, 110, 0, TAU); ctx.fill();
+  ctx.restore();
+  ctx.fillStyle = '#e9f3ff'; ctx.beginPath(); ctx.arc(790, 54, 19, 0, TAU); ctx.fill();
+  ctx.fillStyle = 'rgba(160,190,225,.4)'; ctx.beginPath(); ctx.arc(796, 49, 4, 0, TAU); ctx.fill();
+  ctx.beginPath(); ctx.arc(785, 60, 2.6, 0, TAU); ctx.fill();
+  // звёзды
+  for (let i = 0; i < 34; i++) {
+    const sx = (i * 197 + 37) % W, sy = (i * 53 + 11) % 70;
+    const tw = 0.35 + 0.65 * Math.abs(Math.sin(t * 1.6 + i));
+    ctx.fillStyle = 'rgba(225,238,255,' + (0.55 * tw) + ')';
+    ctx.fillRect(sx, sy, 1.6, 1.6);
+  }
+  // дальний хребет со снежными вершинами
+  drawMountainLayer(px, 0.035, 0.72, 1.7, HORIZON + 30, 242, ['#f4f9ff', '#93aed0', '#5b7aa6', '#3b5885'], 'rgba(248,252,255,.62)');
+  // средний хребет
+  drawMountainLayer(px, 0.075, 1.12, 4.2, HORIZON + 38, 182, ['#e3edf9', '#6f8cb6', '#3b5784', '#233a5e'], 'rgba(238,246,255,.52)');
+  // ближние лесистые склоны
+  drawMountainLayer(px, 0.15, 1.9, 7.9, HORIZON + 44, 108, ['#c2d6e9', '#3e5c7c', '#223c57', '#14263b'], 'rgba(226,239,252,.36)');
+  // ели на ближнем хребте
+  const offN = px * 0.15;
+  for (let x = 10; x < W; x += 22) {
+    const h = ridgeH(x + offN, 1.9, 7.9) * valleyK(x);
+    if (valleyK(x) < 0.55) continue;
+    const y = HORIZON + 44 - 108 * h;
+    const s = 0.55 + ((x * 37) % 10) * 0.045;
+    ctx.fillStyle = '#12233a';
+    ctx.beginPath();
+    ctx.moveTo(x, y - 15 * s); ctx.lineTo(x + 6 * s, y + 3); ctx.lineTo(x - 6 * s, y + 3);
+    ctx.closePath(); ctx.fill();
+  }
+  // река в долине
+  drawRiver(t);
+  // дымка в долине
+  const vg = ctx.createRadialGradient(W * 0.5, HORIZON + 6, 10, W * 0.5, HORIZON + 6, 230);
+  vg.addColorStop(0, 'rgba(214,232,250,.42)'); vg.addColorStop(1, 'rgba(214,232,250,0)');
+  ctx.fillStyle = vg; ctx.beginPath(); ctx.ellipse(W * 0.5, HORIZON + 4, 230, 36, 0, 0, TAU); ctx.fill();
+}
+
+function laneQuad(xa, xb, rFar, rNear) {
+  const a = proj(xa, rFar), b = proj(xb, rFar), c = proj(xb, rNear), d = proj(xa, rNear);
+  if (!a || !b || !c || !d) return;
+  ctx.beginPath();
+  ctx.moveTo(a.sx, a.sy); ctx.lineTo(b.sx, b.sy); ctx.lineTo(c.sx, c.sy); ctx.lineTo(d.sx, d.sy);
+  ctx.closePath();
+}
+
+function drawGround(px, t) {
+  // снег от горизонта до низа экрана
+  const g = ctx.createLinearGradient(0, HORIZON, 0, H);
+  g.addColorStop(0, '#a9c4e2'); g.addColorStop(0.1, '#d7e8f8'); g.addColorStop(0.42, '#eef6ff'); g.addColorStop(0.78, '#e4f0fc'); g.addColorStop(1, '#c4d9ef');
+  ctx.fillStyle = g; ctx.fillRect(0, HORIZON, W, H - HORIZON);
+  // дымка на горизонте
+  const hz = ctx.createLinearGradient(0, HORIZON - 6, 0, HORIZON + 46);
+  hz.addColorStop(0, 'rgba(206,226,246,.95)'); hz.addColorStop(1, 'rgba(206,226,246,0)');
+  ctx.fillStyle = hz; ctx.fillRect(0, HORIZON - 6, W, 54);
+
+  const rFar = 2400, rNear = -PLAYER_Z + 72;
+  // лёгкое затемнение склонов за трассой (без линий и «рельсов»)
+  ctx.fillStyle = 'rgba(120,155,200,.10)';
+  laneQuad(-1200, -262, rFar, rNear); ctx.fill();
+  laneQuad(262, 1200, rFar, rNear); ctx.fill();
+  // бегущие полосы снега (ощущение скорости)
+  const SPAN = 2200, N = 44;
+  const off = ((px % (SPAN / N)) + SPAN / N) % (SPAN / N);
+  ctx.lineCap = 'round';
+  for (let i = 0; i < N; i++) {
+    const r = ((i * SPAN / N - off) % SPAN + SPAN) % SPAN - 140;
+    if (r < -150 || r > rFar) continue;
+    const lx = ((i * 197) % 560) - 280;
+    const a = proj(lx, r), b = proj(lx, r + 30);
+    if (!a || !b) continue;
+    const fade = clamp(a.s * 1.9, 0, 1) * clamp((rFar - r) / 500, 0, 1);
+    ctx.strokeStyle = 'rgba(255,255,255,' + (0.5 * fade) + ')';
+    ctx.lineWidth = Math.max(1, 2.6 * a.s);
+    ctx.beginPath(); ctx.moveTo(a.sx, a.sy); ctx.lineTo(b.sx, b.sy); ctx.stroke();
+  }
+  ctx.lineCap = 'butt';
+  // блёстки
+  for (let i = 0; i < 46; i++) {
+    const r = ((i * 263 - px * 1.0) % 1800 + 1800) % 1800 - 100;
+    const lx = ((i * 331) % 600) - 300;
+    const p = proj(lx, r);
+    if (!p || p.sy > H - 8) continue;
+    const tw = 0.35 + 0.65 * Math.abs(Math.sin(t * 2.4 + i * 1.7));
+    ctx.fillStyle = 'rgba(255,255,255,' + (0.6 * tw * clamp(p.s * 1.6, 0, 1)) + ')';
+    const sz = Math.max(1, 2.4 * p.s);
+    ctx.fillRect(p.sx, p.sy, sz, sz);
+  }
+}
+
+function drawDrift(c, x, y, s, seed, hit) {
+  c.save(); c.translate(x, y); c.scale(s, s);
+  c.fillStyle = 'rgba(30,60,100,.22)';
+  c.beginPath(); c.ellipse(2, 3, 52, 9, 0, 0, TAU); c.fill();
+  c.beginPath();
+  c.moveTo(-48, 3);
+  c.bezierCurveTo(-40, -6, -34, -28, -12, -36);
+  c.bezierCurveTo(8, -44, 28, -28, 36, -10);
+  c.quadraticCurveTo(44, -2, 50, 3);
+  c.closePath();
+  const g = c.createLinearGradient(0, -42, 0, 4);
+  g.addColorStop(0, '#ffffff'); g.addColorStop(0.5, '#e4effa'); g.addColorStop(1, '#9cb8d6');
+  c.fillStyle = g; c.fill();
+  c.strokeStyle = 'rgba(86,120,160,.85)'; c.lineWidth = 2.2; c.lineJoin = 'round'; c.stroke();
+  c.strokeStyle = 'rgba(150,180,214,.6)'; c.lineWidth = 1.8; c.lineCap = 'round';
+  c.beginPath(); c.moveTo(-22, -16); c.quadraticCurveTo(-8, -28, 10, -24); c.stroke();
+  c.beginPath(); c.moveTo(4, -8); c.quadraticCurveTo(16, -14, 26, -6); c.stroke();
+  c.strokeStyle = 'rgba(255,255,255,.85)'; c.lineWidth = 1.6;
+  c.beginPath(); c.moveTo(-28, -8); c.quadraticCurveTo(-22, -22, -6, -30); c.stroke();
+  c.lineCap = 'butt';
+  c.restore();
+}
+
+function drawTree(c, x, y, s, seed, hit) {
+  c.save(); c.translate(x, y); c.scale(s, s);
+  c.fillStyle = 'rgba(30,60,100,.24)';
+  c.beginPath(); c.ellipse(4, 3, 36, 8, 0, 0, TAU); c.fill();
+  c.fillStyle = '#4a3323'; rrect(c, -6, -24, 12, 27, 3); c.fill();
+  c.strokeStyle = 'rgba(24,14,8,.9)'; c.lineWidth = 2; c.stroke();
+  const tiers = [[-26, 40, 38], [-54, 34, 34], [-80, 28, 32], [-104, 21, 30]];
+  for (const [topY, hw, hh] of tiers) {
+    const baseY = topY + hh;
+    c.beginPath();
+    c.moveTo(0, topY);
+    c.quadraticCurveTo(hw * 0.55, topY + hh * 0.55, hw, baseY);
+    c.quadraticCurveTo(hw * 0.5, baseY + 5, 0, baseY + 2);
+    c.quadraticCurveTo(-hw * 0.5, baseY + 5, -hw, baseY);
+    c.quadraticCurveTo(-hw * 0.55, topY + hh * 0.55, 0, topY);
+    c.closePath();
+    const g = c.createLinearGradient(-hw, topY, hw, baseY);
+    g.addColorStop(0, '#2b6a4c'); g.addColorStop(0.5, '#1c4a36'); g.addColorStop(1, '#0f2b20');
+    c.fillStyle = g; c.fill();
+    c.strokeStyle = 'rgba(8,24,16,.9)'; c.lineWidth = 2.2; c.lineJoin = 'round'; c.stroke();
+    c.save();
+    c.beginPath();
+    c.moveTo(0, topY); c.lineTo(hw, baseY); c.lineTo(-hw, baseY); c.closePath(); c.clip();
+    c.fillStyle = 'rgba(244,250,255,.95)';
+    c.beginPath();
+    c.moveTo(-hw, topY + hh * 0.28);
+    c.quadraticCurveTo(-hw * 0.4, topY + hh * 0.36, 0, topY + hh * 0.22);
+    c.quadraticCurveTo(hw * 0.45, topY + hh * 0.34, hw, topY + hh * 0.26);
+    c.lineTo(hw, topY - 4); c.lineTo(-hw, topY - 4); c.closePath(); c.fill();
+    c.restore();
+    c.strokeStyle = 'rgba(120,190,150,.4)'; c.lineWidth = 1.8; c.lineCap = 'round';
+    c.beginPath(); c.moveTo(-hw * 0.5, topY + hh * 0.6); c.lineTo(-hw * 0.75, baseY - 4); c.stroke();
+    c.lineCap = 'butt';
+  }
+  c.restore();
+}
+
+function drawPole(sx, sy, s, col) {
+  const h = 118 * s, w = Math.max(1.4, 6 * s);
+  ctx.fillStyle = 'rgba(30,60,100,.22)';
+  ctx.beginPath(); ctx.ellipse(sx + 4 * s, sy + 1, 12 * s, 3.5 * s, 0, 0, TAU); ctx.fill();
+  ctx.strokeStyle = 'rgba(30,42,60,.9)'; ctx.lineWidth = w + 1.6;
+  ctx.beginPath(); ctx.moveTo(sx, sy); ctx.lineTo(sx, sy - h); ctx.stroke();
+  ctx.strokeStyle = col; ctx.lineWidth = w;
+  ctx.beginPath(); ctx.moveTo(sx, sy - h); ctx.lineTo(sx, sy - h * 0.62); ctx.stroke();
+  ctx.strokeStyle = '#f2f6fb'; ctx.lineWidth = w;
+  ctx.beginPath(); ctx.moveTo(sx, sy - h * 0.62); ctx.lineTo(sx, sy - h * 0.46); ctx.stroke();
+}
+
+function drawFinishGate(r) {
+  if (r < -70 || r > 2500) return;
+  const pL = proj(-262, r), pR = proj(262, r);
+  if (!pL || !pR) return;
+  const s = pL.s;
+  const a = clamp((2500 - r) / 450, 0, 1);
+  ctx.save();
+  ctx.globalAlpha = a;
+  // линия финиша на снегу (шахматная)
+  const p0 = proj(-262, r), p1 = proj(-262, r + 26), p2 = proj(262, r + 26), p3 = proj(262, r);
+  if (p1 && p2) {
+    const segs = 8;
+    for (let k = 0; k < segs; k++) {
+      const xa = lerp(-262, 262, k / segs), xb = lerp(-262, 262, (k + 1) / segs);
+      const qa = proj(xa, r), qb = proj(xb, r), qc = proj(xb, r + 26), qd = proj(xa, r + 26);
+      if (!qa || !qb || !qc || !qd) continue;
+      ctx.fillStyle = k % 2 ? '#1a2331' : '#f2f7ff';
+      ctx.beginPath(); ctx.moveTo(qa.sx, qa.sy); ctx.lineTo(qb.sx, qb.sy); ctx.lineTo(qc.sx, qc.sy); ctx.lineTo(qd.sx, qd.sy); ctx.closePath(); ctx.fill();
+    }
+  }
+  // стойки ворот
+  const postH = 245 * s, postW = Math.max(2.5, 15 * s);
+  for (const px of [pL.sx, pR.sx]) {
+    ctx.fillStyle = '#d8e2ee';
+    ctx.fillRect(px - postW / 2, pL.sy - postH, postW, postH);
+    ctx.strokeStyle = 'rgba(40,60,90,.85)'; ctx.lineWidth = Math.max(1, 2.4 * s);
+    ctx.strokeRect(px - postW / 2, pL.sy - postH, postW, postH);
+    ctx.fillStyle = '#ff5a4a';
+    ctx.fillRect(px - postW / 2, pL.sy - postH, postW, 28 * s);
+  }
+  // баннер
+  const bw = pR.sx - pL.sx, bx = pL.sx, by = pL.sy - postH, bh = 56 * s;
+  rrect(ctx, bx, by, bw, bh, 8 * s);
+  ctx.fillStyle = '#f3f7ff'; ctx.fill();
+  ctx.save(); rrect(ctx, bx, by, bw, bh, 8 * s); ctx.clip();
+  const cell = Math.max(4, bw / 12);
+  for (let i = 0; i < 12; i++) {
+    if (i % 2 === 0) {
+      ctx.fillStyle = '#1a2230';
+      ctx.fillRect(bx + i * cell, by, cell, 7 * s);
+      ctx.fillRect(bx + i * cell, by + bh - 7 * s, cell, 7 * s);
+    }
+  }
+  ctx.restore();
+  ctx.strokeStyle = 'rgba(20,30,45,.9)'; ctx.lineWidth = Math.max(1.2, 2.6 * s);
+  rrect(ctx, bx, by, bw, bh, 8 * s); ctx.stroke();
+  if (s > 0.2) {
+    ctx.fillStyle = '#16202e'; ctx.font = font(Math.max(10, 24 * s), 800);
+    ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    ctx.fillText('ФИНИШ', bx + bw / 2, by + bh / 2 + 1);
+  }
+  ctx.restore();
+}
+
+function collectItems(px) {
+  const items = [];
+  const rMin = -170, rMax = 2450;
+  for (const o of OBSTACLES) {
+    const r = o.x - px;
+    if (r < rMin || r > rMax) continue;
+    items.push({ r, kind: 'obs', o });
+  }
+  for (const d of DECOR) {
+    const r = d.x - px;
+    if (r < rMin || r > rMax) continue;
+    items.push({ r, kind: 'decor', o: d });
+  }
+  for (const po of POLES) {
+    const r = po.x - px;
+    if (r < rMin || r > rMax) continue;
+    items.push({ r, kind: 'pole', o: po });
+  }
+  const rf = FINISH_X - px;
+  if (rf >= rMin && rf <= rMax) items.push({ r: rf, kind: 'finish' });
+  items.sort((a, b) => b.r - a.r);
+  return items;
+}
+
+function drawItem(it) {
+  const r = it.r;
+  if (it.kind === 'finish') { drawFinishGate(r); return; }
+  if (it.kind === 'pole') {
+    const p = proj(it.o.lx, r);
+    if (!p) return;
+    const a = clamp((2400 - r) / 400, 0, 1);
+    if (a <= 0) return;
+    ctx.save(); ctx.globalAlpha = a; drawPole(p.sx, p.sy, p.s, it.o.c); ctx.restore();
+    return;
+  }
+  const o = it.o;
+  const p = proj(o.lx, r);
+  if (!p) return;
+  const a = clamp((2450 - r) / 420, 0, 1);
+  if (a <= 0) return;
+  ctx.save();
+  ctx.globalAlpha = a;
+  if (it.kind === 'obs') {
+    const sc = p.s * o.s * (o.kind === 'drift' ? 1.0 : 0.92);
+    if (o.kind === 'drift') drawDrift(ctx, p.sx, p.sy, sc, o.seed, o.hit);
+    else drawTree(ctx, p.sx, p.sy, sc, o.seed, o.hit);
+  } else {
+    drawTree(ctx, p.sx, p.sy, p.s * o.s, o.seed, false);
+  }
+  ctx.restore();
+}
+
+function drawHints() {
+  for (const h of G.hints) {
+    const a = clamp(Math.min(h.t / 0.4, (h.life - h.t) / 0.55), 0, 1);
+    if (a <= 0) continue;
+    ctx.save();
+    ctx.globalAlpha = a * 0.78;
+    ctx.translate(h.x, h.y + h.t * h.vy);
+    ctx.rotate(h.rot);
+    const t1 = 'ПЕРЕКАНТОВАТЬСЯ';
+    const t2 = h.combo;
+    ctx.font = font(11.5, 700);
+    const w2 = ctx.measureText(t2).width + 14;
+    ctx.font = font(12.5, 800);
+    const w1 = ctx.measureText(t1).width + 14;
+    const pw = Math.max(w1, w2) + 22, ph = 52;
+    rrect(ctx, -pw / 2, -ph / 2, pw, ph, 10);
+    ctx.fillStyle = 'rgba(8,14,26,.72)'; ctx.fill();
+    ctx.strokeStyle = 'rgba(255,214,90,.75)'; ctx.lineWidth = 1.8; ctx.stroke();
+    ctx.fillStyle = '#ffd95a'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    ctx.fillText(t1, 0, -11);
+    const bw = w2, bh = 22;
+    rrect(ctx, -bw / 2, 2, bw, bh, 6);
+    ctx.fillStyle = 'rgba(255,236,170,.16)'; ctx.fill();
+    ctx.strokeStyle = 'rgba(255,236,170,.55)'; ctx.lineWidth = 1.3; ctx.stroke();
+    ctx.fillStyle = '#fff3cf'; ctx.font = font(11.5, 700);
+    ctx.fillText(t2, 0, 13.5);
+    ctx.restore();
+  }
+}
+
+function drawSnowfall(px, t) {
+  for (const f of SNOWFLAKES) {
+    const x = ((f.x - px * 0.06 - t * f.sp * 0.4) % W + W) % W;
+    const y = ((f.y + t * f.sp + Math.sin(t * 1.3 + f.ph) * 12) % H + H) % H;
+    ctx.fillStyle = 'rgba(255,255,255,' + (0.35 + 0.35 * Math.sin(f.ph + t)) + ')';
+    ctx.beginPath(); ctx.arc(x, y, f.r, 0, TAU); ctx.fill();
+  }
+}
+
+// ============================================================
+// 6. ЛОГИКА
+// ============================================================
+const G = {
+  phase: 'menu', time: 0, elapsed: 0, paused: false,
+  hp: MAX_HP, x: START_X, lat: 0, latVel: 0, camLat: 0,
+  speed: START_SPEED, gassing: false, carving: false, carveVis: 0, edgeSprayT: 0,
+  fall: null, invuln: 0, lethal: false,
+  shake: 0, shakeX: 0, shakeY: 0, flash: 0, flashCol: '255,90,70',
+  hints: [], hintT: 0.4, hintLast: -1, particles: [], popups: [],
+  resultT: 0, endReason: '', snap: null,
+  keys: {}, touchGas: false, touchBrake: false,
+  best: 0, falls: 0, edgeCatches: 0, bumps: 0, carveSprayT: 0, newBest: false
+};
+try { G.best = parseFloat(localStorage.getItem('slope_best') || '0') || 0; } catch (e) {}
+
+function addPopup(text, col) {
+  G.popups.push({ text, col, t: 0, life: 1.5 });
+}
+function spawnPuffs(x, y, n, col, spread) {
+  for (let i = 0; i < n; i++) {
+    const a = -Math.PI * (0.08 + Math.random() * 0.84);
+    const sp = 40 + Math.random() * (spread || 150);
+    G.particles.push({
+      x, y, vx: Math.cos(a) * sp * 1.5 + (Math.random() - 0.5) * 40, vy: Math.sin(a) * sp,
+      life: 0.35 + Math.random() * 0.55, max: 0.9, r: 1.6 + Math.random() * 3.6,
+      col: col || 'rgba(245,251,255,.95)', grav: 430
+    });
+  }
+}
+function spawnSpray() {
+  const px = playerScreenX(), py = PLAYER_Y;
+  for (let i = 0; i < 4; i++) {
+    const side = Math.random() < 0.5 ? -1 : 1;
+    G.particles.push({
+      x: px + side * (30 + Math.random() * 28), y: py - 8 + Math.random() * 14,
+      vx: side * (80 + Math.random() * 190), vy: -50 - Math.random() * 150,
+      life: 0.3 + Math.random() * 0.45, max: 0.75, r: 1.8 + Math.random() * 3.4,
+      col: 'rgba(250,253,255,.95)', grav: 400
+    });
+  }
+}
+
+function triggerFall(kind) {
+  if (G.fall) return;
+  G.hp = Math.max(0, G.hp - 1);
+  G.flash = 1; G.flashCol = kind === 'edge' ? '120,200,255' : '255,90,70';
+  G.shake = Math.max(G.shake, kind === 'edge' ? 10 : 14);
+  G.falls++;
+  if (kind === 'edge') G.edgeCatches++; else G.bumps++;
+  G.fall = { t: 0, kind, puffed: false };
+  G.carving = false; G.gassing = false;
+  G.lethal = G.hp <= 0;
+  addPopup(kind === 'edge' ? 'ПЕРЕДНИЙ КАНТ! −1 HP' : 'ПРЕПЯТСТВИЕ! −1 HP', kind === 'edge' ? '#9fe6ff' : '#ffb0a0');
+  Sfx.fall();
+  spawnPuffs(playerScreenX(), PLAYER_Y - 4, 10, 'rgba(245,251,255,.95)', 120);
+}
+
+function takeSnap() {
+  return {
+    time: G.elapsed, hp: G.hp, falls: G.falls, edgeCatches: G.edgeCatches,
+    bumps: G.bumps, best: G.best, newBest: G.newBest || false
+  };
+}
+function finishWin() {
+  if (G.phase !== 'play') return;
+  G.phase = 'win'; G.resultT = 0; G.endReason = 'finish'; G.newBest = false;
+  if (!G.best || G.elapsed < G.best) {
+    G.best = G.elapsed; G.newBest = true;
+    try { localStorage.setItem('slope_best', String(G.elapsed)); } catch (e) {}
+  }
+  G.snap = takeSnap();
+  Sfx.win();
+}
+function finishLose(reason) {
+  if (G.phase !== 'play') return;
+  G.phase = 'lose'; G.resultT = 0; G.endReason = reason || 'edge';
+  G.fall = null; G.lethal = false;
+  G.snap = takeSnap();
+  Sfx.lose();
+}
+function pausePlay() {
+  if (G.phase !== 'play' || G.paused) return;
+  G.paused = true; G.keys = {}; G.touchGas = false; G.touchBrake = false;
+}
+function resumePlay() {
+  if (G.phase !== 'play' || !G.paused) return;
+  G.paused = false; Sfx.tap();
+}
+function startGame() {
+  G.phase = 'play'; G.elapsed = 0; G.paused = false; G.hp = MAX_HP;
+  G.x = START_X; G.lat = 0; G.latVel = 0; G.camLat = 0; G.speed = START_SPEED;
+  G.gassing = false; G.carving = false; G.carveVis = 0; G.edgeSprayT = 0;
+  G.fall = null; G.invuln = 0; G.lethal = false;
+  G.shake = 0; G.shakeX = 0; G.shakeY = 0; G.flash = 0;
+  G.hints.length = 0; G.hintT = 0.6; G.hintLast = -1;
+  G.particles.length = 0; G.popups.length = 0;
+  G.resultT = 0; G.endReason = ''; G.snap = null; G.newBest = false;
+  G.falls = 0; G.edgeCatches = 0; G.bumps = 0; G.carveSprayT = 0;
+  G.keys = {}; G.touchGas = false; G.touchBrake = false;
+  for (const o of OBSTACLES) o.hit = false;
+  Sfx.unlock(); Sfx.tap();
+}
+
+function updateFx(dt) {
+  G.shake = Math.max(0, G.shake - dt * 26);
+  G.shakeX = Math.sin(G.time * 97) * G.shake;
+  G.shakeY = Math.cos(G.time * 83) * G.shake * 0.7;
+  G.flash = Math.max(0, G.flash - dt * 2.2);
+  for (let i = G.hints.length - 1; i >= 0; i--) {
+    const h = G.hints[i]; h.t += dt;
+    if (h.t >= h.life) G.hints.splice(i, 1);
+  }
+  for (let i = G.popups.length - 1; i >= 0; i--) {
+    const p = G.popups[i]; p.t += dt;
+    if (p.t >= p.life) G.popups.splice(i, 1);
+  }
+  for (let i = G.particles.length - 1; i >= 0; i--) {
+    const p = G.particles[i];
+    p.life -= dt;
+    if (p.life <= 0 || p.y > H + 30) { G.particles.splice(i, 1); continue; }
+    p.vy += p.grav * dt; p.x += p.vx * dt; p.y += p.vy * dt;
+  }
+}
+
+function updatePlay(dt) {
+  // --- падение ---
+  if (G.fall) {
+    const F = G.fall; F.t += dt;
+    G.speed = Math.max(70, G.speed - 380 * dt);
+    G.latVel += (0 - G.latVel) * Math.min(1, dt * 6);
+    G.lat = clamp(G.lat + G.latVel * dt, -LAT_MAX, LAT_MAX);
+    G.x += G.speed * dt;
+    if (!F.puffed && F.t >= 0.42) {
+      F.puffed = true;
+      spawnPuffs(playerScreenX() + 34, PLAYER_Y - 2, 24, 'rgba(248,252,255,.96)', 200);
+      Sfx.thud();
+      G.shake = Math.max(G.shake, 12);
+    }
+    if (F.t >= FALL_TIME) {
+      const kind = F.kind;
+      G.fall = null;
+      if (G.lethal) { finishLose(kind); return; }
+      G.speed = FALL_SPEED_RESET; G.invuln = INVULN_TIME;
+    }
+    return;
+  }
+
+  // --- управление: склон разгоняет сам, ↓ торможение, ← → плавно от края к краю склона ---
+  const brake = !!(G.keys.ArrowDown || G.keys.KeyS || G.touchBrake);
+  const steer = (G.keys.ArrowRight || G.keys.KeyD ? 1 : 0) - (G.keys.ArrowLeft || G.keys.KeyA ? 1 : 0);
+  G.gassing = false;
+  G.carving = brake;
+  if (brake) {
+    G.speed -= BRAKE * dt;
+    G.carveSprayT -= dt;
+    if (G.carveSprayT <= 0) {
+      G.carveSprayT = 0.028;
+      spawnSpray();
+      if (Math.random() < 0.2) Sfx.carve();
+    }
+  } else {
+    // гравитация: едем вниз — скорость растёт сама
+    G.speed += ACCEL * dt;
+  }
+  G.speed = clamp(G.speed, MIN_SPEED, MAX_SPEED);
+  G.carveVis += ((brake ? 1 : 0) - G.carveVis) * Math.min(1, dt * 9);
+
+  // --- поперечное скольжение «листом»: плавно, без рывков ---
+  const targetVel = steer * LAT_SPEED;
+  G.latVel += (targetVel - G.latVel) * Math.min(1, dt * 7.5);
+  G.lat += G.latVel * dt;
+  if (G.lat < -LAT_MAX) { G.lat = -LAT_MAX; if (G.latVel < 0) G.latVel = 0; }
+  if (G.lat > LAT_MAX) { G.lat = LAT_MAX; if (G.latVel > 0) G.latVel = 0; }
+  if (Math.abs(G.latVel) > 130) {
+    G.edgeSprayT -= dt;
+    if (G.edgeSprayT <= 0) {
+      G.edgeSprayT = 0.05;
+      const sgn = G.latVel > 0 ? -1 : 1;
+      const px = playerScreenX(), py = PLAYER_Y;
+      G.particles.push({
+        x: px + sgn * (34 + Math.random() * 32), y: py - 6 + Math.random() * 12,
+        vx: sgn * (60 + Math.random() * 140), vy: -30 - Math.random() * 115,
+        life: 0.22 + Math.random() * 0.32, max: 0.56, r: 1.5 + Math.random() * 2.8,
+        col: 'rgba(248,252,255,.92)', grav: 400
+      });
+    }
+  }
+
+  // --- движение ---
+  G.x += G.speed * dt;
+
+  // --- подсказки на средней скорости ---
+  if (G.speed >= HINT_MIN && G.speed <= HINT_MAX) {
+    G.hintT -= dt;
+    if (G.hintT <= 0 && G.hints.length < 4) {
+      G.hintT = 1.5 + Math.random() * 1.4;
+      let ci = Math.floor(Math.random() * HINT_COMBOS.length);
+      if (ci === G.hintLast) ci = (ci + 1) % HINT_COMBOS.length;
+      G.hintLast = ci;
+      G.hints.push({
+        combo: HINT_COMBOS[ci],
+        x: 130 + Math.random() * (W - 260),
+        y: 112 + Math.random() * 230,
+        t: 0, life: 2.3 + Math.random() * 0.9,
+        vy: -8 - Math.random() * 8, rot: (Math.random() - 0.5) * 0.14
+      });
+    }
+  } else {
+    G.hintT = Math.min(G.hintT, 0.35);
+  }
+
+  // --- подсечка переднего канта: без предупреждений ---
+  if (G.speed >= CATCH_SPEED && G.invuln <= 0) {
+    triggerFall('edge');
+    return;
+  }
+
+  // --- препятствия ---
+  if (G.invuln <= 0) {
+    for (const o of OBSTACLES) {
+      if (o.hit) continue;
+      const hw = (o.kind === 'tree' ? 28 : 46) * o.s;
+      if (Math.abs(o.x - G.x) < hw && Math.abs(o.lx - G.lat) < hw + PLAYER_HALF) {
+        o.hit = true;
+        triggerFall('obstacle');
+        return;
+      }
+    }
+  }
+
+  // --- финиш ---
+  if (G.x >= FINISH_X) { finishWin(); return; }
+}
+
+function update(dt) {
+  G.time += dt;
+  if (G.phase === 'play') {
+    if (G.paused) { updateFx(dt); return; }
+    G.elapsed += dt;
+    if (G.invuln > 0) G.invuln = Math.max(0, G.invuln - dt);
+    updatePlay(dt);
+  } else if (G.phase === 'win' || G.phase === 'lose') {
+    G.resultT += dt;
+  }
+  if (!(G.phase === 'play' && G.paused)) {
+    G.camLat += (G.lat - G.camLat) * Math.min(1, dt * 4.5);
+  }
+  updateFx(dt);
+}
+
+// ============================================================
+// 7. ОТРИСОВКА СЦЕНЫ, ИНТЕРФЕЙС, ВВОД
+// ============================================================
+function drawPlayerWorld(t) {
+  const px = playerScreenX(), py = PLAYER_Y;
+  const flick = G.invuln > 0 && Math.sin(t * 42) > 0;
+  ctx.save();
+  ctx.translate(px, py);
+  if (flick) ctx.globalAlpha = 0.62;
+  if (!G.fall) {
+    const lean = clamp(G.latVel / LAT_SPEED, -1, 1);
+    drawRiderBack(ctx, { t, brake: G.carveVis, gas: 0, lean, crouch: 0 });
+  } else {
+    const F = G.fall, k = F.t;
+    let ang;
+    if (k < 0.42) ang = smooth(k / 0.42) * Math.PI;
+    else if (k < 1.15) ang = Math.PI + Math.sin((k - 0.42) * 16) * 0.07 * Math.max(0, 1 - (k - 0.42) * 3);
+    else ang = Math.PI * (1 - smooth(clamp((k - 1.15) / (FALL_TIME - 1.15), 0, 1)));
+    const kk = ang / Math.PI;
+    const oy = -HEAD_H * (1 - kk) + HEAD_H * Math.cos(ang);
+    const ox = 28 * kk;
+    // райдер кувыркается вперёд вместе с доской и втыкается головой в снег
+    ctx.save();
+    ctx.translate(ox, oy);
+    const rs = 1 - 0.08 * kk;
+    ctx.scale(rs, rs);
+    ctx.rotate(ang);
+    drawRiderBack(ctx, { t, brake: 0, gas: 0, lean: 0 });
+    ctx.restore();
+  }
+  ctx.restore();
+}
+
+function drawParticlesWorld() {
+  for (const p of G.particles) {
+    const a = clamp(p.life / p.max, 0, 1);
+    ctx.globalAlpha = a; ctx.fillStyle = p.col;
+    ctx.beginPath(); ctx.arc(p.x, p.y, p.r * (0.5 + 0.5 * a), 0, TAU); ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+}
+
+function drawPopups() {
+  for (const p of G.popups) {
+    const k = p.t / p.life, a = clamp(1 - k * k, 0, 1);
+    const sx = playerScreenX();
+    const sy = PLAYER_Y - 172 - 34 * k;
+    ctx.save();
+    ctx.globalAlpha = a;
+    ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    ctx.font = font(15, 800);
+    ctx.lineWidth = 4; ctx.lineJoin = 'round'; ctx.strokeStyle = 'rgba(6,12,22,.92)';
+    ctx.strokeText(p.text, sx, sy); ctx.fillStyle = p.col; ctx.fillText(p.text, sx, sy);
+    ctx.restore();
+  }
+}
+
+function fmtTime(s, tenths) {
+  s = Math.max(0, s);
+  const m = Math.floor(s / 60), r = s - m * 60;
+  if (tenths) {
+    const sec = Math.floor(r), d = Math.floor((r - sec) * 10);
+    return m + ':' + (sec < 10 ? '0' : '') + sec + '.' + d;
+  }
+  const sec = Math.floor(r);
+  return m + ':' + (sec < 10 ? '0' : '') + sec;
+}
+function heartPath(c, x, y, s) {
+  c.beginPath();
+  c.moveTo(x, y + s * 0.8);
+  c.bezierCurveTo(x - s * 1.55, y - s * 0.25, x - s * 0.8, y - s * 1.3, x, y - s * 0.45);
+  c.bezierCurveTo(x + s * 0.8, y - s * 1.3, x + s * 1.55, y - s * 0.25, x, y + s * 0.8);
+  c.closePath();
+}
+
+function drawHud() {
+  // левая панель: название, таймер, жизни, скорость
+  const x = 14, y = 12, w = 322, h = 102;
+  ctx.save();
+  rrect(ctx, x, y, w, h, 14);
+  ctx.fillStyle = 'rgba(8,14,26,.76)'; ctx.fill();
+  ctx.strokeStyle = 'rgba(160,210,255,.28)'; ctx.lineWidth = 1.5; ctx.stroke();
+  ctx.textBaseline = 'alphabetic';
+  ctx.textAlign = 'left'; ctx.font = font(17, 800); ctx.fillStyle = '#e4f1ff';
+  ctx.fillText('СКЛОН', x + 14, y + 26);
+  ctx.textAlign = 'right'; ctx.font = font(16, 800); ctx.fillStyle = '#cfe6ff';
+  ctx.fillText(fmtTime(G.elapsed), x + w - 14, y + 26);
+  // жизни
+  ctx.textAlign = 'left'; ctx.font = font(10.5, 800); ctx.fillStyle = '#9fb8d8';
+  ctx.fillText('ЖИЗНИ', x + 14, y + 52);
+  for (let i = 0; i < MAX_HP; i++) {
+    const hx = x + 70 + i * 22, hy = y + 47;
+    heartPath(ctx, hx, hy, 7.4);
+    if (i < G.hp) {
+      const hg = ctx.createLinearGradient(0, hy - 8, 0, hy + 7);
+      hg.addColorStop(0, '#bfeaff'); hg.addColorStop(1, '#3f9fe0');
+      ctx.fillStyle = hg; ctx.fill();
+      ctx.strokeStyle = 'rgba(10,30,56,.85)'; ctx.lineWidth = 1.4; ctx.stroke();
+      ctx.fillStyle = 'rgba(255,255,255,.55)';
+      ctx.beginPath(); ctx.arc(hx - 2.2, hy - 2.6, 1.2, 0, TAU); ctx.fill();
+    } else {
+      ctx.fillStyle = 'rgba(80,105,140,.3)'; ctx.fill();
+      ctx.strokeStyle = 'rgba(130,160,195,.45)'; ctx.lineWidth = 1.3; ctx.stroke();
+    }
+  }
+  // скорость
+  ctx.textAlign = 'left'; ctx.font = font(10.5, 800); ctx.fillStyle = '#9fb8d8';
+  ctx.fillText('СКОРОСТЬ', x + 14, y + 78);
+  const bx = x + 92, bw = 214, by = y + 68, bh = 11;
+  const catchK = (CATCH_SPEED - MIN_SPEED) / (MAX_SPEED - MIN_SPEED);
+  const k = clamp((G.speed - MIN_SPEED) / (MAX_SPEED - MIN_SPEED), 0, 1);
+  rrect(ctx, bx, by, bw, bh, 5.5); ctx.fillStyle = 'rgba(16,28,46,.95)'; ctx.fill();
+  ctx.save(); rrect(ctx, bx, by, bw, bh, 5.5); ctx.clip();
+  ctx.fillStyle = 'rgba(255,70,70,.34)'; ctx.fillRect(bx + bw * catchK, by, bw * (1 - catchK), bh);
+  const sg = ctx.createLinearGradient(bx, 0, bx + bw, 0);
+  sg.addColorStop(0, '#5ee7ff'); sg.addColorStop(0.62, '#8dffa8'); sg.addColorStop(0.92, '#ffd24d'); sg.addColorStop(1, '#ff6b6b');
+  ctx.fillStyle = sg; ctx.fillRect(bx, by, bw * k, bh);
+  ctx.restore();
+  ctx.strokeStyle = 'rgba(160,200,235,.45)'; ctx.lineWidth = 1.2; rrect(ctx, bx, by, bw, bh, 5.5); ctx.stroke();
+  ctx.strokeStyle = 'rgba(255,95,95,.95)'; ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.moveTo(bx + bw * catchK, by - 3); ctx.lineTo(bx + bw * catchK, by + bh + 3); ctx.stroke();
+  // статус канта
+  ctx.textAlign = 'left'; ctx.font = font(9.5, 800);
+  ctx.fillStyle = G.carving ? '#7fe3ff' : 'rgba(150,178,208,.55)';
+  ctx.fillText(G.carving ? 'КАНТ ЗАРЕЗАН — ТОРМОЖЕНИЕ' : 'ГРАВИТАЦИЯ — РАЗГОН', bx, y + 94);
+  ctx.restore();
+
+  // правая панель: трасса
+  const px = W - 322, py = 12, pw = 308, ph = 56;
+  ctx.save();
+  rrect(ctx, px, py, pw, ph, 14);
+  ctx.fillStyle = 'rgba(8,14,26,.76)'; ctx.fill();
+  ctx.strokeStyle = 'rgba(160,210,255,.28)'; ctx.lineWidth = 1.5; ctx.stroke();
+  const lx0 = px + 18, lx1 = px + pw - 18, ly = py + 33;
+  ctx.fillStyle = 'rgba(150,180,210,.65)'; ctx.font = font(9.5, 800); ctx.textAlign = 'left'; ctx.textBaseline = 'middle';
+  ctx.fillText('ТРАССА', lx0, py + 14);
+  ctx.textAlign = 'right'; ctx.fillStyle = '#cfe6ff';
+  ctx.fillText(G.best ? 'ЛУЧШЕЕ ' + fmtTime(G.best, true) : 'РЕКОРДА НЕТ', lx1, py + 14);
+  ctx.strokeStyle = 'rgba(130,160,195,.45)'; ctx.lineWidth = 4; ctx.lineCap = 'round';
+  ctx.beginPath(); ctx.moveTo(lx0, ly); ctx.lineTo(lx1, ly); ctx.stroke();
+  ctx.lineCap = 'butt';
+  const prog = clamp(G.x / FINISH_X, 0, 1);
+  ctx.strokeStyle = '#7fe3ff'; ctx.lineWidth = 4;
+  ctx.beginPath(); ctx.moveTo(lx0, ly); ctx.lineTo(lx0 + (lx1 - lx0) * prog, ly); ctx.stroke();
+  ctx.fillStyle = '#ff6a4a'; rrect(ctx, lx1 - 3, ly - 7, 6, 14, 2); ctx.fill();
+  const mx = lx0 + prog * (lx1 - lx0);
+  ctx.fillStyle = '#ffe27a';
+  ctx.beginPath(); ctx.arc(mx, ly, 4.4, 0, TAU); ctx.fill();
+  ctx.strokeStyle = 'rgba(20,30,50,.85)'; ctx.lineWidth = 1.5; ctx.stroke();
+  ctx.restore();
+
+  // нижняя подсказка
+  ctx.save();
+  ctx.font = font(11.5, 700); ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  const hint = '↓ — тормозить  ·  ← → — по склону  ·  P — пауза  ·  M — звук';
+  const hw = ctx.measureText(hint).width + 34;
+  rrect(ctx, W / 2 - hw / 2, H - 32, hw, 24, 12);
+  ctx.fillStyle = 'rgba(6,12,22,.62)'; ctx.fill();
+  ctx.fillStyle = 'rgba(214,232,250,.84)'; ctx.fillText(hint, W / 2, H - 19.5);
+  ctx.restore();
+}
+
+function drawMenu() {
+  const x = 232, y = 86, w = 496, h = 368;
+  ctx.save();
+  rrect(ctx, x, y, w, h, 20);
+  const bg = ctx.createLinearGradient(0, y, 0, y + h);
+  bg.addColorStop(0, 'rgba(16,28,46,.94)'); bg.addColorStop(1, 'rgba(6,10,18,.95)');
+  ctx.fillStyle = bg; ctx.fill();
+  ctx.strokeStyle = 'rgba(160,210,255,.45)'; ctx.lineWidth = 2; ctx.stroke();
+  ctx.textAlign = 'left'; ctx.textBaseline = 'alphabetic';
+  ctx.font = font(29, 800); ctx.fillStyle = '#e4f1ff';
+  ctx.fillText('СКЛОН', x + 24, y + 44);
+  ctx.font = font(11.5, 800); ctx.fillStyle = '#8fa9cc';
+  ctx.fillText('НОЧНОЙ СПУСК НА СНОУБОРДЕ', x + 25, y + 62);
+  const lines = [
+    'Доедь до финиша как можно быстрее. В запасе 3 жизни.',
+    'Склон разгоняет сам — тормози ↓ / S, чтобы не разогнаться.',
+    '← → или A / D — плавно смещаться от края к краю склона.',
+    'Герой скользит поперёк склона «листом» на заднем канте.',
+    'На пределе скорости кант подсекается сам — падение и −1 жизнь.',
+    'Сугробы и ёлки тоже сбивают с ног. Прыгать нельзя.',
+    'Сенсор: удерживай палец на экране — тормоз.'
+  ];
+  ctx.font = font(12.5, 600); ctx.fillStyle = '#c9dbf2';
+  let ly = y + 88;
+  for (const ln of lines) { ctx.fillText(ln, x + 24, ly); ly += 20; }
+  if (G.best) {
+    ctx.font = font(11.5, 800); ctx.fillStyle = '#ffd95a';
+    ctx.fillText('ЛУЧШЕЕ ВРЕМЯ: ' + fmtTime(G.best, true), x + 24, ly + 4);
+  }
+  const pulse = 0.5 + 0.5 * Math.sin(G.time * 5);
+  const by = y + h - 62;
+  rrect(ctx, x + 24, by, w - 48, 36, 18);
+  const bgr = ctx.createLinearGradient(x + 24, 0, x + w - 24, 0);
+  bgr.addColorStop(0, '#8fe6ff'); bgr.addColorStop(1, '#4d9df0');
+  ctx.save(); ctx.globalAlpha = 0.82 + 0.18 * pulse; ctx.fillStyle = bgr; ctx.fill(); ctx.restore();
+  ctx.strokeStyle = 'rgba(255,255,255,' + (0.3 + 0.35 * pulse) + ')'; ctx.lineWidth = 1.6; ctx.stroke();
+  ctx.textAlign = 'center'; ctx.font = font(14.5, 800); ctx.fillStyle = '#061426';
+  ctx.fillText('ПРОБЕЛ / КЛИК — НА СКЛОН', x + w / 2, by + 23);
+  ctx.font = font(10.5, 700); ctx.fillStyle = '#8fa9cc';
+  ctx.fillText('P — пауза · M — звук · R — начать заново', x + w / 2, y + h - 9);
+  ctx.restore();
+}
+
+function drawResult() {
+  const win = G.phase === 'win';
+  const s = G.snap || takeSnap();
+  const w = 480, h = 318, x = 240, y = 106, cxm = x + w / 2;
+  ctx.save();
+  rrect(ctx, x, y, w, h, 22);
+  const bg = ctx.createLinearGradient(0, y, 0, y + h);
+  bg.addColorStop(0, win ? 'rgba(18,44,64,.95)' : 'rgba(54,18,24,.95)');
+  bg.addColorStop(1, 'rgba(6,10,18,.95)');
+  ctx.fillStyle = bg; ctx.fill();
+  ctx.strokeStyle = win ? 'rgba(150,225,255,.8)' : 'rgba(255,120,120,.8)'; ctx.lineWidth = 2.2; ctx.stroke();
+  ctx.textAlign = 'center'; ctx.textBaseline = 'alphabetic';
+  ctx.font = font(29, 800); ctx.fillStyle = win ? '#e4f1ff' : '#ff8080';
+  ctx.fillText(win ? 'ФИНИШ!' : 'ПАДЕНИЕ', cxm, y + 48);
+  ctx.font = font(13, 700); ctx.fillStyle = '#c9dbf2';
+  let sub;
+  if (win) sub = s.newBest ? 'Новый рекорд трассы!' : 'Спуск пройден.';
+  else if (G.endReason === 'obstacle') sub = 'Сугроб или ёлка на трассе.';
+  else sub = 'Передний кант подсечён на разгоне. Не гони так.';
+  ctx.fillText(sub, cxm, y + 74);
+  const cols = [
+    [win ? 'ВРЕМЯ' : 'В ПУТИ', fmtTime(s.time, true)],
+    ['ПАДЕНИЯ', String(s.falls)],
+    ['ЛУЧШЕЕ', s.best ? fmtTime(s.best, true) : '—']
+  ];
+  for (let i = 0; i < 3; i++) {
+    const colx = x + w * (i + 0.5) / 3;
+    ctx.font = font(10.5, 800); ctx.fillStyle = '#8fa9cc';
+    ctx.fillText(cols[i][0], colx, y + 110);
+    ctx.font = font(24, 800); ctx.fillStyle = '#ffffff';
+    ctx.fillText(cols[i][1], colx, y + 140);
+  }
+  ctx.strokeStyle = 'rgba(160,205,255,.18)'; ctx.lineWidth = 1.5;
+  ctx.beginPath(); ctx.moveTo(x + 26, y + 158); ctx.lineTo(x + w - 26, y + 158); ctx.stroke();
+  const facts = [
+    ['ПЕРЕДНИЙ КАНТ', String(s.edgeCatches)],
+    ['ПРЕПЯТСТВИЯ', String(s.bumps)],
+    ['ЖИЗНИ', s.hp + ' / ' + MAX_HP]
+  ];
+  for (let i = 0; i < 3; i++) {
+    const colx = x + w * (i + 0.5) / 3;
+    ctx.font = font(10, 800); ctx.fillStyle = '#7f97ba';
+    ctx.fillText(facts[i][0], colx, y + 182);
+    ctx.font = font(14, 800); ctx.fillStyle = '#dbe9fb';
+    ctx.fillText(facts[i][1], colx, y + 204);
+  }
+  const tip = win ? 'Попробуй пройти трассу ещё быстрее.'
+    : (G.endReason === 'obstacle' ? 'Объезжай сугробы и ёлки стрелками ← →.'
+      : 'Тормози ↓ / S заранее: не заходи в красную зону.');
+  ctx.font = font(12.5, 700); ctx.fillStyle = win ? '#bfe6ff' : '#ffc0c0';
+  ctx.fillText(tip, cxm, y + 242);
+  const pulse = 0.5 + 0.5 * Math.sin(G.time * 5);
+  ctx.font = font(13.5, 800); ctx.fillStyle = 'rgba(255,255,255,' + (0.6 + 0.4 * pulse) + ')';
+  ctx.fillText('ПРОБЕЛ / КЛИК — ЕЩЁ РАЗ', cxm, y + h - 20);
+  ctx.restore();
+}
+
+function drawPause() {
+  ctx.save();
+  ctx.fillStyle = 'rgba(4,8,16,.55)'; ctx.fillRect(0, 0, W, H);
+  const w = 380, h = 150, x = (W - w) / 2, y = 180;
+  rrect(ctx, x, y, w, h, 20);
+  ctx.fillStyle = 'rgba(14,24,40,.96)'; ctx.fill();
+  ctx.strokeStyle = 'rgba(160,210,255,.5)'; ctx.lineWidth = 2; ctx.stroke();
+  ctx.textAlign = 'center'; ctx.textBaseline = 'alphabetic';
+  ctx.font = font(30, 800); ctx.fillStyle = '#e4f1ff';
+  ctx.fillText('ПАУЗА', W / 2, y + 58);
+  ctx.font = font(14, 700); ctx.fillStyle = '#c9dbf2';
+  ctx.fillText('ПРОБЕЛ / КЛИК — продолжить', W / 2, y + 92);
+  ctx.font = font(12, 600); ctx.fillStyle = '#8fa9cc';
+  ctx.fillText('R — начать заново · M — звук', W / 2, y + 118);
+  ctx.restore();
+}
+
+function render() {
+  const t = G.time, px = G.x;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.globalAlpha = 1; ctx.globalCompositeOperation = 'source-over';
+  ctx.clearRect(0, 0, W, H);
+
+  ctx.save();
+  ctx.translate(G.shakeX, G.shakeY);
+  drawSky(px, t);
+  drawGround(px, t);
+  drawHints();
+  const items = collectItems(px);
+  let i = 0;
+  for (; i < items.length && items[i].r >= 0; i++) drawItem(items[i]);
+  drawPlayerWorld(t);
+  for (; i < items.length; i++) drawItem(items[i]);
+  drawParticlesWorld();
+  drawPopups();
+  ctx.restore();
+
+  drawSnowfall(px, t);
+
+  // вспышка урона
+  if (G.flash > 0.01) {
+    ctx.fillStyle = 'rgba(' + G.flashCol + ',' + (0.3 * G.flash) + ')';
+    ctx.fillRect(0, 0, W, H);
+  }
+  // виньетка
+  const vg = ctx.createRadialGradient(W / 2, H / 2, 210, W / 2, H / 2, 580);
+  vg.addColorStop(0, 'rgba(0,0,0,0)'); vg.addColorStop(1, 'rgba(2,6,14,.5)');
+  ctx.fillStyle = vg; ctx.fillRect(0, 0, W, H);
+
+  if (G.phase === 'play') {
+    drawHud();
+    if (G.paused) drawPause();
+  } else if (G.phase === 'menu') {
+    drawMenu();
+  } else {
+    drawResult();
+  }
+}
+
+// --- ввод ---
+window.addEventListener('keydown', e => {
+  if (e.code === 'Space' || e.code === 'ArrowUp' || e.code === 'ArrowDown' || e.code === 'ArrowLeft' || e.code === 'ArrowRight') e.preventDefault();
+  if (e.repeat) return;
+  G.keys[e.code] = true;
+  if (e.code === 'KeyM') { Sfx.toggleMute(); return; }
+  if (e.code === 'KeyP') {
+    if (G.phase === 'play') { if (G.paused) resumePlay(); else pausePlay(); }
+    return;
+  }
+  if (e.code === 'KeyR') { if (G.phase !== 'menu') startGame(); return; }
+  if (G.phase === 'menu') {
+    if (e.code === 'Space' || e.code === 'Enter') startGame();
+    return;
+  }
+  if (G.phase === 'win' || G.phase === 'lose') {
+    if (e.code === 'Space' || e.code === 'Enter') startGame();
+    return;
+  }
+  if (G.phase !== 'play') return;
+  if (G.paused) {
+    if (e.code === 'Space' || e.code === 'Enter') resumePlay();
+    return;
+  }
+});
+window.addEventListener('keyup', e => { G.keys[e.code] = false; });
+window.addEventListener('blur', () => { G.keys = {}; G.touchGas = false; G.touchBrake = false; });
+canvas.addEventListener('pointerdown', e => {
+  e.preventDefault();
+  Sfx.unlock();
+  if (G.phase !== 'play') { startGame(); return; }
+  if (G.paused) { resumePlay(); return; }
+  G.touchBrake = true;
+}, { passive: false });
+window.addEventListener('pointerup', () => { G.touchGas = false; G.touchBrake = false; });
+window.addEventListener('pointercancel', () => { G.touchGas = false; G.touchBrake = false; });
+document.addEventListener('visibilitychange', () => { if (document.hidden) pausePlay(); });
+
+// --- отладочный доступ ---
+window.__slope = {
+  G, startGame, update, render, triggerFall, finishWin, finishLose, pausePlay, resumePlay,
+  WORLD_LEN, FINISH_X, START_X, OBSTACLES, LAT_MAX, LAT_SPEED, CATCH_SPEED, MAX_SPEED, MIN_SPEED, MAX_HP, START_SPEED, Sfx, proj, playerScreenX
+};
+
+// --- главный цикл ---
+let lastNow = performance.now();
+function frame(now) {
+  let dt = (now - lastNow) / 1000; lastNow = now;
+  if (dt > 0.05) dt = 0.05; if (dt < 0) dt = 0;
+  update(dt);
+  render();
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+
+})();
+</script>
+</body>
+</html>
